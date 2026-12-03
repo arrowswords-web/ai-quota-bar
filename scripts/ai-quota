@@ -1,0 +1,297 @@
+#!/usr/bin/python3
+"""ai-quota — โควตาที่เหลือของ Claude / Codex / Gemini / Grok ในเครื่อง Mac ของคุณ
+
+  ai-quota                 พิมพ์ JSON (ใช้ cache ไม่เกิน 4 นาที)
+  ai-quota --fresh         ดึงใหม่ทันที
+  ai-quota --text          สรุปสั้นเป็นข้อความ
+
+ทำงานในเครื่องเท่านั้น: อ่าน login จากที่ที่แต่ละโปรแกรมเก็บไว้เอง ส่งไปที่เซิร์ฟเวอร์ของ
+ค่ายนั้นเท่านั้น ไม่เก็บ token เพิ่ม ไม่เขียนทับไฟล์ login และไม่ต่ออายุ login ของ
+Claude / Codex / Grok เอง ผลลัพธ์มีแค่เปอร์เซ็นต์กับเวลารีเซ็ต
+
+ใช้ API ภายในที่ค่ายไม่ได้เปิดเป็นทางการ (ชุดเดียวกับที่ตัวโปรแกรมของค่ายใช้เอง)
+ถ้าค่ายเปลี่ยนระบบ ค่ายนั้นจะขึ้นว่าอ่านไม่ได้จนกว่าจะอัปเดตสคริปต์
+MIT License
+"""
+import fcntl
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+VERSION = "1.0.0"
+HOME = os.path.expanduser("~")
+CACHE_DIR = os.path.join(HOME, "Library", "Caches", "ai-quota-bar")
+CACHE_FILE = os.path.join(CACHE_DIR, "usage.json")
+MAX_AGE = 240
+TIMEOUT = 15
+UA = "ai-quota-bar/" + VERSION
+
+
+class NotInstalled(Exception):
+    """ไม่มีโปรแกรมนี้ในเครื่อง — ไม่ต้องโชว์"""
+
+
+def _req(url, headers=None, data=None):
+    h = {"User-Agent": UA}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, headers=h)
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        return json.load(r)
+
+
+def _load(path):
+    if not os.path.exists(path):
+        raise NotInstalled()
+    with open(path) as f:
+        return json.load(f)
+
+
+def _row(label, used_pct, resets_at=None):
+    left = max(0.0, min(100.0, 100.0 - float(used_pct or 0)))
+    return {"label": label, "left": int(round(left)), "resetsAt": resets_at}
+
+
+def _window_label(seconds):
+    if not seconds:
+        return "โควตา"
+    h = seconds / 3600.0
+    if abs(h - 168) < 1:
+        return "รายสัปดาห์"
+    if abs(h - 24) < 1:
+        return "รายวัน"
+    if abs(h - 5) < 0.5:
+        return "5 ชั่วโมง"
+    return "รอบ %d ชม." % round(h)
+
+
+# ---------- Claude (Claude Code) ----------
+def claude():
+    tok = None
+    try:
+        raw = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        if raw:
+            tok = json.loads(raw)["claudeAiOauth"]["accessToken"]
+    except Exception:
+        tok = None
+    if not tok:
+        path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR", os.path.join(HOME, ".claude")), ".credentials.json")
+        tok = (_load(path).get("claudeAiOauth") or {}).get("accessToken")
+    if not tok:
+        raise NotInstalled()
+    u = _req("https://api.anthropic.com/api/oauth/usage", {
+        "Authorization": "Bearer " + tok,
+        "anthropic-beta": "oauth-2025-04-20",
+    })
+    rows = []
+    if u.get("five_hour"):
+        rows.append(_row("5 ชั่วโมง", u["five_hour"].get("utilization"), u["five_hour"].get("resets_at")))
+    limits = u.get("limits") or []
+    for lim in limits:
+        if lim.get("kind") == "weekly_all":
+            rows.append(_row("รายสัปดาห์", lim.get("percent_precise", lim.get("percent")), lim.get("resets_at")))
+    for lim in limits:
+        model = ((lim.get("scope") or {}).get("model") or {}).get("display_name")
+        if lim.get("kind") == "weekly_scoped" and model:
+            rows.append(_row("รายสัปดาห์ · " + model, lim.get("percent_precise", lim.get("percent")), lim.get("resets_at")))
+    if not limits and u.get("seven_day"):
+        rows.append(_row("รายสัปดาห์", u["seven_day"].get("utilization"), u["seven_day"].get("resets_at")))
+    ex = u.get("extra_usage") or {}
+    if ex.get("is_enabled") and ex.get("monthly_limit"):
+        rows.append(_row("ยอดใช้จ่ายรายเดือน", 100.0 * (ex.get("used_credits") or 0) / ex["monthly_limit"]))
+    return rows
+
+
+# ---------- Codex (ChatGPT login) ----------
+def codex():
+    home = os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex"))
+    t = (_load(os.path.join(home, "auth.json")).get("tokens") or {})
+    if not t.get("access_token"):
+        raise NotInstalled()  # ใช้ API key ไม่ใช่ login ChatGPT — ไม่มีโควตารายสัปดาห์
+    h = {"Authorization": "Bearer " + t["access_token"], "OpenAI-Beta": "codex-1", "Originator": "Codex Desktop"}
+    if t.get("account_id"):
+        h["Chatgpt-Account-Id"] = t["account_id"]
+    u = _req("https://chatgpt.com/backend-api/wham/usage", h)
+    rows = []
+    rl = u.get("rate_limit") or {}
+    for key in ("primary_window", "secondary_window"):
+        w = rl.get(key)
+        if w:
+            reset = datetime.fromtimestamp(w["reset_at"], tz=timezone.utc).isoformat() if w.get("reset_at") else None
+            rows.append(_row(_window_label(w.get("limit_window_seconds")), w.get("used_percent"), reset))
+    return rows
+
+
+# ---------- Grok (Grok CLI login) ----------
+def grok():
+    g = _load(os.path.join(os.environ.get("GROK_HOME", os.path.join(HOME, ".grok")), "auth.json"))
+    c = g.get("https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828") or g.get("https://accounts.x.ai/sign-in")
+    if not c or not c.get("key") or c.get("auth_mode") == "api_key":
+        raise NotInstalled()
+    u = _req("https://cli-chat-proxy.grok.com/v1/billing?format=credits", {"Authorization": "Bearer " + c["key"]})
+    cfg = u.get("config") or {}
+    period = cfg.get("currentPeriod") or {}
+    label = "รายสัปดาห์" if "WEEK" in (period.get("type") or "") else "รอบนี้"
+    return [_row(label, cfg.get("creditUsagePercent"), period.get("end"))]
+
+
+# ---------- Gemini (Antigravity / Gemini CLI) ----------
+CODE_ASSIST = "https://cloudcode-pa.googleapis.com/v1internal:"
+
+
+def _google_refresh(client_id, client_secret, refresh_token, token_uri="https://oauth2.googleapis.com/token"):
+    body = urllib.parse.urlencode({
+        "client_id": client_id, "client_secret": client_secret,
+        "refresh_token": refresh_token, "grant_type": "refresh_token",
+    }).encode()
+    return _req(token_uri, data=body)["access_token"]  # ไม่เขียนกลับลงไฟล์
+
+
+def _gemini_cli_client():
+    """หา client id/secret ของ Gemini CLI จากตัวโปรแกรมที่ติดตั้งอยู่ (ไม่ฝังไว้ในสคริปต์)"""
+    roots = glob.glob("/opt/homebrew/lib/node_modules/@google/gemini-cli*") + \
+        glob.glob("/opt/homebrew/Cellar/gemini-cli/*/libexec/lib/node_modules/@google/gemini-cli*") + \
+        glob.glob("/usr/local/lib/node_modules/@google/gemini-cli*") + \
+        glob.glob(os.path.join(HOME, ".npm-global/lib/node_modules/@google/gemini-cli*")) + \
+        glob.glob(os.path.join(HOME, ".nvm/versions/node/*/lib/node_modules/@google/gemini-cli*"))
+    for root in roots:
+        for path in glob.glob(os.path.join(root, "**", "oauth2.js"), recursive=True):
+            s = open(path, errors="ignore").read()
+            cid = re.search(r"OAUTH_CLIENT_ID\s*=\s*['\"]([^'\"]+)", s)
+            sec = re.search(r"OAUTH_CLIENT_SECRET\s*=\s*['\"]([^'\"]+)", s)
+            if cid and sec:
+                return cid.group(1), sec.group(1)
+    return None
+
+
+def _gemini_source():
+    """คืน (access_token, project_or_None, ชื่อแหล่ง)"""
+    override = os.environ.get("AIQB_GEMINI_TOKEN_FILE")
+    paths = [override] if override else []
+    # Antigravity ที่ login ผ่าน T3 Code
+    paths += glob.glob(os.path.join(HOME, ".t3/userdata/providers/antigravity/*/antigravity-acp/acp_token.json"))
+    for p in paths:
+        if p and os.path.exists(p):
+            t = json.load(open(p))
+            at = _google_refresh(t["client_id"], t["client_secret"], t["refresh_token"],
+                                 t.get("token_uri", "https://oauth2.googleapis.com/token"))
+            return at, t.get("project_id"), "antigravity"
+    # Gemini CLI
+    p = os.path.join(HOME, ".gemini", "oauth_creds.json")
+    if os.path.exists(p):
+        c = json.load(open(p))
+        if c.get("access_token") and (c.get("expiry_date") or 0) / 1000.0 > time.time() + 60:
+            return c["access_token"], os.environ.get("GOOGLE_CLOUD_PROJECT"), "gemini-cli"
+        client = _gemini_cli_client()
+        if client and c.get("refresh_token"):
+            return _google_refresh(client[0], client[1], c["refresh_token"]), os.environ.get("GOOGLE_CLOUD_PROJECT"), "gemini-cli"
+        raise RuntimeError("login Gemini CLI หมดอายุ — เปิด gemini สักครั้ง")
+    raise NotInstalled()
+
+
+def gemini():
+    at, project, source = _gemini_source()
+    # เซิร์ฟเวอร์แยกสิทธิ์ตามโปรแกรมที่ login จึงต้องบอกชื่อโปรแกรมเจ้าของ token
+    h = {"Authorization": "Bearer " + at, "Content-Type": "application/json",
+         "User-Agent": "antigravity" if source == "antigravity" else "GeminiCLI"}
+    if not project:
+        r = _req(CODE_ASSIST + "loadCodeAssist", h, json.dumps({"metadata": {
+            "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"}}).encode())
+        proj = r.get("cloudaicompanionProject")
+        project = proj.get("id") if isinstance(proj, dict) else proj
+        if not project:
+            reason = ((r.get("ineligibleTiers") or [{}])[0]).get("reasonCode") or "ไม่พบโปรเจกต์"
+            raise RuntimeError("บัญชีนี้ไม่มีโควตา Gemini (%s)" % reason)
+    q = _req(CODE_ASSIST + "retrieveUserQuota", h, json.dumps({"project": project}).encode())
+    groups = {}
+    for b in q.get("buckets") or []:
+        mid = (b.get("modelId") or "").lower()
+        if mid.startswith("claude-"):
+            key = "Claude ใน Antigravity"
+        elif mid.startswith("gemini-") and "pro" in mid:
+            key = "Gemini Pro"
+        elif mid.startswith("gemini-"):
+            key = "Gemini"
+        else:
+            continue
+        groups.setdefault(key, []).append(b)
+    rows = []
+    for label in ("Gemini Pro", "Gemini", "Claude ใน Antigravity"):
+        bs = groups.get(label)
+        if bs:
+            worst = min(bs, key=lambda b: b.get("remainingFraction", 1))
+            rows.append(_row(label, 100.0 * (1 - float(worst.get("remainingFraction", 1))), worst.get("resetTime")))
+    return rows
+
+
+PROVIDERS = [("claude", "Claude", claude), ("codex", "Codex", codex),
+             ("gemini", "Gemini", gemini), ("grok", "Grok", grok)]
+
+
+def _short_error(e):
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (401, 403):
+            return "login หมดอายุ — เปิดโปรแกรมนั้นสักครั้ง"
+        return "เซิร์ฟเวอร์ตอบ %d" % e.code
+    if isinstance(e, urllib.error.URLError):
+        return "ต่อเน็ตไม่ได้"
+    return (str(e) or e.__class__.__name__)[:80]
+
+
+def collect():
+    def one(p):
+        pid, name, fn = p
+        try:
+            return {"id": pid, "name": name, "rows": fn(), "error": None}
+        except NotInstalled:
+            return None
+        except Exception as e:  # noqa: BLE001 — แสดงเป็นสถานะ
+            return {"id": pid, "name": name, "rows": [], "error": _short_error(e)}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        out = [p for p in ex.map(one, PROVIDERS) if p]
+    return {"version": VERSION, "checkedAt": datetime.now(timezone.utc).isoformat(), "providers": out}
+
+
+def cached(max_age):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with open(os.path.join(CACHE_DIR, ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # widget กับ menu bar ไม่ยิงซ้อนกัน
+        try:
+            if time.time() - os.path.getmtime(CACHE_FILE) < max_age:
+                with open(CACHE_FILE) as f:
+                    return json.load(f)
+        except (OSError, ValueError):
+            pass
+        data = collect()
+        tmp = CACHE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, CACHE_FILE)
+        return data
+
+
+def as_text(d):
+    lines = []
+    for p in d["providers"]:
+        if p["error"]:
+            lines.append("%s: อ่านไม่ได้ (%s)" % (p["name"], p["error"]))
+        for r in p["rows"]:
+            lines.append("%s · %s: เหลือ %d%%" % (p["name"], r["label"], r["left"]))
+    return "\n".join(lines) or "ไม่พบ Claude Code / Codex / Gemini / Grok ที่ login ไว้ในเครื่องนี้"
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    data = cached(0 if "--fresh" in args else MAX_AGE)
+    print(as_text(data) if "--text" in args else json.dumps(data, ensure_ascii=False, indent=1))
